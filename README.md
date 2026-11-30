@@ -69,6 +69,15 @@ GitHub Actions の `RL Rank Live Board` ワークフローを手動 dispatch。
 旧形式（テキスト版）のボードは、初回の画像ボード実行時に置き換え／削除
 される（state の移行処理）。
 
+## 失敗通知
+
+GitHub の失敗通知は原因を問わず全 run 飛ぶため、リポジトリの
+Watch → Custom で「Actions」を外して止めてある。代わりに
+`RL Rank Failure Watchdog` ワークフローが rank の run 完了ごとに
+直近結果を見て、**2回以上連続で失敗した時だけ**アラート Issue を
+立てる（次の成功で自動クローズ）。単発の失敗（GitHub のランナー
+障害、Epic 側の一時エラー）は通知されない。
+
 ## トークン復旧手順
 
 refresh token の所有者は Actions cache（`state/`）。cache は7日使われないと

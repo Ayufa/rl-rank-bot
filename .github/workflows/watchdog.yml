@@ -1,0 +1,92 @@
+name: RL Rank Failure Watchdog
+
+# Failure-notification filter for the rank workflow.
+#
+# GitHub notifies on EVERY failed run, including failures that
+# are not the bot's fault (GitHub runner outages, transient
+# Epic errors). The owner only wants to hear about real,
+# sustained breakage, so:
+#
+#   - a single failed run stays silent;
+#   - 2+ CONSECUTIVE failed runs open one alert issue
+#     (that issue is the notification);
+#   - the next successful run closes the issue automatically.
+#
+# Pair this with GitHub's own per-repo setting: Watch ->
+# Custom -> uncheck "Actions", so raw per-run failure
+# notifications are off and this issue is the only channel.
+
+on:
+  workflow_run:
+    workflows: ["RL Rank Live Board"]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  issues: write
+
+concurrency:
+  group: rank-failure-watchdog
+  cancel-in-progress: false
+
+jobs:
+  watchdog:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Open or close the alert issue based on recent runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TITLE="⚠️ RL Rank Live Board: 連続失敗アラート"
+
+          # Consecutive failures among the most recent
+          # completed rank runs (newest first).
+          CONCLUSIONS=$(gh run list --workflow=rank.yml --limit 20 \
+            --json status,conclusion \
+            --jq '.[] | select(.status=="completed") | .conclusion')
+          COUNT=0
+          while IFS= read -r c; do
+            if [ "$c" = "failure" ]; then
+              COUNT=$((COUNT + 1))
+            else
+              break
+            fi
+          done <<< "$CONCLUSIONS"
+          echo "consecutive failures: $COUNT"
+
+          OPEN=$(gh issue list --state open --limit 50 \
+            --json number,title \
+            --jq ".[] | select(.title == \"$TITLE\") | .number" | head -n 1)
+
+          if [ "$COUNT" -ge 2 ]; then
+            if [ -z "$OPEN" ]; then
+              RECENT=$(gh run list --workflow=rank.yml --limit 5 \
+                --json databaseId,conclusion,createdAt,url \
+                --jq '.[] | "- [\(.conclusion)] \(.createdAt) \(.url)"')
+              gh issue create --title "$TITLE" --body "RL Rank Live Board のワークフローが **${COUNT} 回連続で失敗** しています（ボードの更新が止まっている可能性）。
+
+          直近の run:
+          ${RECENT}
+
+          単発の失敗（GitHub のランナー障害、Epic 側の一時エラー等）は通知しない設定のため、この Issue は「連続失敗＝本当に直す必要がある状態」のときだけ立ちます。
+
+          よくある原因と対処:
+          - トークンのチェーン切れ → README の「Recovering a broken token chain」
+          - Epic 側の障害 → 時間をおいて回復を確認
+          - GitHub Actions 側の障害 → 同上
+
+          次の run が成功すると、この Issue は自動で閉じられます。"
+              echo "alert issue opened"
+            else
+              echo "alert issue #$OPEN already open; staying silent"
+            fi
+          elif [ "$COUNT" -eq 0 ] && [ -n "$OPEN" ]; then
+            gh issue close "$OPEN" \
+              --comment "✅ 回復しました: rank ワークフローの成功を確認したため自動で閉じます。"
+            echo "alert issue #$OPEN closed (recovered)"
+          else
+            echo "no action (count=$COUNT, open='${OPEN}')"
+          fi
