@@ -78,6 +78,17 @@ Watch → Custom で「Actions」を外して止めてある。代わりに
 立てる（次の成功で自動クローズ）。単発の失敗（GitHub のランナー
 障害、Epic 側の一時エラー）は通知されない。
 
+## PsyNet バージョン自動追随
+
+RL のビルド更新で PsyNet の必須バージョンが上がると、認証が
+`VersionMismatch` で全拒否され全 run が失敗する（2026-12-18 に
+約20時間発生）。`RL Rank PsyNet Version Auto-Bump` ワークフローが
+30分ごとに上流 dank/rlapi の psynet.go を確認し、版の定数
+（gameVersion / featureSet / buildSecret）が変わっていれば
+vendored コピーへその3値だけを自動移植してコミットし、検証の
+rank run を dispatch する。vendored コピー内のローカルパッチ
+（ProxyFromEnvironment）は移植前に無事か確認される。
+
 ## トークン復旧手順
 
 refresh token の所有者は Actions cache（`state/`）。cache は7日使われないと
