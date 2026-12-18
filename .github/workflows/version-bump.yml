@@ -1,0 +1,111 @@
+name: RL Rank PsyNet Version Auto-Bump
+
+# Self-healing for Rocket League updates.
+#
+# Every RL build update moves PsyNet to a new game version and
+# AuthPlayer starts rejecting the bot with VersionMismatch
+# until the vendored rlapi version constants are bumped (this
+# took the boards down for ~20h on 2026-12-18). Upstream
+# dank/rlapi publishes the new constants, usually within a day.
+#
+# This workflow checks upstream psynet.go every 30 minutes and,
+# when the constants differ, ports ONLY the three version
+# constants (gameVersion / featureSet / buildSecret) into the
+# vendored copy — the local ProxyFromEnvironment dialer patch
+# is verified intact before committing — then builds, pushes,
+# and dispatches a rank run so recovery is verified immediately
+# (a success also auto-closes the watchdog's alert issue).
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: psynet-version-bump
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare and port the version constants
+        id: port
+        run: |
+          set -euo pipefail
+          FILE=third_party/rlapi/psynet.go
+          UP=$(mktemp)
+          curl -fsSL https://raw.githubusercontent.com/dank/rlapi/master/psynet.go -o "$UP"
+
+          extract() { grep -E "^[[:space:]]*$1[[:space:]]*=" "$2" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/'; }
+
+          NEW_GV=$(extract gameVersion "$UP")
+          NEW_FS=$(extract featureSet "$UP")
+          NEW_BS=$(extract buildSecret "$UP")
+
+          # Refuse to port anything that does not match the
+          # known shapes (protects against upstream format
+          # changes turning into a broken commit).
+          [[ "$NEW_GV" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "unexpected gameVersion: '$NEW_GV'"; exit 1; }
+          [[ "$NEW_FS" =~ ^PrimeUpdate[0-9]+_[0-9A-F]{32}$ ]] || { echo "unexpected featureSet: '$NEW_FS'"; exit 1; }
+          [[ "$NEW_BS" =~ ^[0-9a-f]{64}$ ]] || { echo "unexpected buildSecret shape"; exit 1; }
+
+          OLD_GV=$(extract gameVersion "$FILE")
+          if [ "$NEW_GV" = "$OLD_GV" ] \
+             && [ "$NEW_FS" = "$(extract featureSet "$FILE")" ] \
+             && [ "$NEW_BS" = "$(extract buildSecret "$FILE")" ]; then
+            echo "already up to date: $OLD_GV"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "porting version constants: $OLD_GV -> $NEW_GV"
+          sed -i -E "s|^([[:space:]]*gameVersion[[:space:]]*= )\"[^\"]*\"|\1\"$NEW_GV\"|" "$FILE"
+          sed -i -E "s|^([[:space:]]*featureSet[[:space:]]*= )\"[^\"]*\"|\1\"$NEW_FS\"|" "$FILE"
+          sed -i -E "s|^([[:space:]]*buildSecret[[:space:]]*= )\"[^\"]*\"|\1\"$NEW_BS\"|" "$FILE"
+
+          # Verify the port landed and the local patch survived.
+          [ "$(extract gameVersion "$FILE")" = "$NEW_GV" ] || { echo "gameVersion verify failed"; exit 1; }
+          [ "$(extract featureSet "$FILE")" = "$NEW_FS" ] || { echo "featureSet verify failed"; exit 1; }
+          [ "$(extract buildSecret "$FILE")" = "$NEW_BS" ] || { echo "buildSecret verify failed"; exit 1; }
+          grep -q "ProxyFromEnvironment" "$FILE" || { echo "local proxy patch missing; aborting"; exit 1; }
+          git diff
+
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "NEW_GV=$NEW_GV" >> "$GITHUB_ENV"
+          echo "OLD_GV=$OLD_GV" >> "$GITHUB_ENV"
+
+      - name: Build check
+        if: steps.port.outputs.changed == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build
+        if: steps.port.outputs.changed == 'true'
+        run: go build ./... && go vet ./...
+
+      - name: Commit, push and verify with a rank run
+        if: steps.port.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add third_party/rlapi/psynet.go
+          git commit -m "Auto-bump PsyNet game version to $NEW_GV
+
+          Ported from upstream dank/rlapi master (was $OLD_GV).
+          Only the gameVersion / featureSet / buildSecret constants
+          changed; the local ProxyFromEnvironment dialer patch in
+          the vendored copy is untouched."
+          git push
+          gh workflow run rank.yml -f post=true
+          echo "bumped to $NEW_GV and dispatched a verification rank run"
